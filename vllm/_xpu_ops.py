@@ -113,6 +113,120 @@ if hasattr(torch.ops._xpu_C, "int4_gemm_w4a16"):
         return torch.empty((M, N), dtype=input.dtype, device=input.device)
 
 
+def _gdn_run_homogeneous_group(
+    layer: torch.nn.Module,
+    core_attn_out: torch.Tensor,
+    z: torch.Tensor,
+    projected_states_qkvz: torch.Tensor,
+    projected_states_ba: torch.Tensor,
+    conv_weights: torch.Tensor,
+    token_indx: torch.Tensor,
+    num_prefills: int,
+    num_decodes: int,
+    num_spec_decodes: int,
+    has_initial_state: torch.Tensor | None,
+    query_start_loc: torch.Tensor,
+    state_indices_tensor: torch.Tensor,
+    num_accepted_tokens: torch.Tensor | None,
+) -> None:
+    """Run one homogeneous GDN group and scatter its output back.
+
+    The split ``causal_conv1d``/``gated_delta_rule`` ops narrow their inputs to
+    the leading ``num_actual_tokens`` rows, while ``token_indx`` selects the
+    group's tokens from anywhere in the batch. The group's inputs are therefore
+    gathered into a dense buffer and addressed with group-local indices, then
+    the result is scattered back to the original token positions.
+
+    Args:
+        layer: The GDN layer owning the conv/SSM state.
+        core_attn_out: Full-batch output tensor, written in place.
+        z: Full-batch gate tensor, written in place.
+        projected_states_qkvz: Full-batch projected q/k/v/z states.
+        projected_states_ba: Full-batch projected b/a states.
+        conv_weights: Convolution weights for this layer.
+        token_indx: Positions of this group's tokens in the full batch.
+        num_prefills: Prefill sequences in this group (0 for the spec group).
+        num_decodes: Decode sequences in this group (0 for the spec group).
+        num_spec_decodes: Speculative sequences (0 for the non-spec group).
+        has_initial_state: Non-spec initial-state mask, or None.
+        query_start_loc: Cumulative query lengths for this group.
+        state_indices_tensor: Conv/SSM state slots for this group.
+        num_accepted_tokens: Accepted draft counts, spec group only.
+    """
+    num_group_tokens = token_indx.numel()
+    if num_group_tokens == 0:
+        return
+
+    is_spec = num_spec_decodes > 0
+    group_qkvz = projected_states_qkvz.index_select(0, token_indx)
+    group_ba = projected_states_ba.index_select(0, token_indx)
+    group_z = torch.empty(
+        (num_group_tokens, z.size(1), z.size(2)), dtype=z.dtype, device=z.device
+    )
+    group_out = torch.empty(
+        (num_group_tokens, core_attn_out.size(1), core_attn_out.size(2)),
+        dtype=core_attn_out.dtype,
+        device=core_attn_out.device,
+    )
+    local_indx = torch.arange(
+        num_group_tokens, dtype=torch.int32, device=token_indx.device
+    )
+
+    intermediates = torch.ops._xpu_C.causal_conv1d(
+        group_z,
+        group_qkvz,
+        group_ba,
+        layer.num_k_heads,
+        layer.num_v_heads,
+        layer.head_k_dim,
+        layer.head_v_dim,
+        conv_state=layer.kv_cache[0],
+        conv_weights=conv_weights,
+        conv_bias=layer.conv1d.bias,
+        activation=layer.activation,
+        num_prefills=num_prefills,
+        num_decodes=num_decodes,
+        num_spec_decodes=num_spec_decodes,
+        has_initial_state=has_initial_state,
+        non_spec_query_start_loc=None if is_spec else query_start_loc,
+        non_spec_token_indx=None if is_spec else local_indx,
+        non_spec_state_indices_tensor=None if is_spec else state_indices_tensor,
+        spec_query_start_loc=query_start_loc if is_spec else None,
+        spec_token_indx=local_indx if is_spec else None,
+        spec_state_indices_tensor=state_indices_tensor if is_spec else None,
+        num_accepted_tokens=num_accepted_tokens if is_spec else None,
+        num_actual_tokens=num_group_tokens,
+        tp_size=layer.tp_size,
+        reorder_input=not layer.gqa_interleaved_layout,
+    )
+
+    torch.ops._xpu_C.gated_delta_rule(
+        group_out,
+        *intermediates,
+        layer.num_v_heads,
+        layer.head_v_dim,
+        A_log=layer.A_log,
+        dt_bias=layer.dt_bias,
+        ssm_state=layer.kv_cache[1],
+        num_prefills=num_prefills,
+        num_decodes=num_decodes,
+        num_spec_decodes=num_spec_decodes,
+        has_initial_state=has_initial_state,
+        non_spec_query_start_loc=None if is_spec else query_start_loc,
+        non_spec_token_indx=None if is_spec else local_indx,
+        non_spec_state_indices_tensor=None if is_spec else state_indices_tensor,
+        spec_query_start_loc=query_start_loc if is_spec else None,
+        spec_token_indx=local_indx if is_spec else None,
+        spec_state_indices_tensor=state_indices_tensor if is_spec else None,
+        num_accepted_tokens=num_accepted_tokens if is_spec else None,
+        num_actual_tokens=num_group_tokens,
+        tp_size=layer.tp_size,
+    )
+
+    z.index_copy_(0, token_indx, group_z)
+    core_attn_out.index_copy_(0, token_indx, group_out)
+
+
 def _gdn_attention_core_xpu_impl(
     core_attn_out: torch.Tensor,
     z: torch.Tensor,
@@ -167,6 +281,55 @@ def _gdn_attention_core_xpu_impl(
     conv_weights = self.conv1d.weight.view(
         self.conv1d.weight.size(0), self.conv1d.weight.size(2)
     )
+
+    if num_spec_decodes > 0 and num_prefills + num_decodes > 0:
+        # The fused gdn_attention op requires a homogeneous batch: its
+        # causal_conv1d stage rejects speculative and non-speculative tokens in
+        # the same invocation. Continuous batching produces exactly that mix
+        # once a request prefills while another is in speculative decode, so
+        # run the two homogeneous groups through the split ops instead, in the
+        # same order the fused op runs them internally (spec, then non-spec).
+        # State indices are preserved for each group.
+        assert spec_token_indx is not None
+        assert non_spec_token_indx is not None
+        assert spec_query_start_loc is not None
+        assert non_spec_query_start_loc is not None
+        assert spec_state_indices_tensor is not None
+        assert non_spec_state_indices_tensor is not None
+
+        _gdn_run_homogeneous_group(
+            self,
+            core_attn_out,
+            z,
+            projected_states_qkvz,
+            projected_states_ba,
+            conv_weights,
+            spec_token_indx.to(torch.int64),
+            0,
+            0,
+            num_spec_decodes,
+            None,
+            spec_query_start_loc,
+            spec_state_indices_tensor,
+            num_accepted_tokens,
+        )
+        _gdn_run_homogeneous_group(
+            self,
+            core_attn_out,
+            z,
+            projected_states_qkvz,
+            projected_states_ba,
+            conv_weights,
+            non_spec_token_indx.to(torch.int64),
+            num_prefills,
+            num_decodes,
+            0,
+            has_initial_state,
+            non_spec_query_start_loc,
+            non_spec_state_indices_tensor,
+            None,
+        )
+        return
 
     torch.ops._xpu_C.gdn_attention(
         core_attn_out,
