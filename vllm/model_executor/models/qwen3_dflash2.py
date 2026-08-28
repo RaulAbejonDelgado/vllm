@@ -263,7 +263,11 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
             )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return super().embed_input_ids(input_ids) * self.input_embedding_scale
+        embeddings = super().embed_input_ids(input_ids)
+        return (
+            embeddings.to(dtype=self.mask_embedding.dtype)
+            * self.input_embedding_scale
+        )
 
 
 class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
@@ -282,6 +286,7 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     def compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden_states = hidden_states.to(dtype=self.lm_head.weight.dtype)
         return self.candidate_logits_processor.get_top_k_tokens(
             self.lm_head, hidden_states, self.model.candidate_selector.top_k
         )

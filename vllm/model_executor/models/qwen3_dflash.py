@@ -20,7 +20,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
-    QKVParallelLinear,
+    ColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
 )
@@ -213,14 +213,30 @@ class DFlashQwen3Attention(nn.Module):
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
 
-        self.qkv_proj = QKVParallelLinear(
+        # VLLM-DFLASH2-MEM-OPT-009: de-fused QKV into separate q/k/v linears
+        # so each projection can be independently FP8-quantized or kept in
+        # BF16. The draft checkpoint stores q/k/v as separate tensors, so
+        # these load directly by name (no fused-weight splitting needed).
+        self.q_proj = ColumnParallelLinear(
             hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            self.total_num_kv_heads,
+            self.total_num_heads * self.head_dim,
             bias=attention_bias,
             quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
+            prefix=f"{prefix}.q_proj",
+        )
+        self.k_proj = ColumnParallelLinear(
+            hidden_size,
+            self.total_num_kv_heads * self.head_dim,
+            bias=attention_bias,
+            quant_config=quant_config,
+            prefix=f"{prefix}.k_proj",
+        )
+        self.v_proj = ColumnParallelLinear(
+            hidden_size,
+            self.total_num_kv_heads * self.head_dim,
+            bias=attention_bias,
+            quant_config=quant_config,
+            prefix=f"{prefix}.v_proj",
         )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
@@ -269,8 +285,9 @@ class DFlashQwen3Attention(nn.Module):
         with the context K/V from the target model's hidden states. This forward op
         computes attention for the query tokens only.
         See also: precompute_and_store_context_kv"""
-        qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        q, _ = self.q_proj(hidden_states)
+        k, _ = self.k_proj(hidden_states)
+        v, _ = self.v_proj(hidden_states)
 
         # Per-head RMSNorm
         q_shape, k_shape = q.shape, k.shape
@@ -389,9 +406,6 @@ class DFlashQwen3Model(nn.Module):
             "encoder.fc.": "fc.",
         },
         orig_to_new_stacked={
-            ".q_proj": (".qkv_proj", "q"),
-            ".k_proj": (".qkv_proj", "k"),
-            ".v_proj": (".qkv_proj", "v"),
             ".gate_proj": (".gate_up_proj", 0),
             ".up_proj": (".gate_up_proj", 1),
         },
@@ -486,20 +500,39 @@ class DFlashQwen3Model(nn.Module):
     ) -> None:
         self._hidden_norm_weight = self.hidden_norm.weight.data
 
-        # KV projection weights: [num_layers * 2 * kv_size, hidden_size]
-        kv_weights = [a.qkv_proj.weight[a.q_size :] for a in layers_attn]
-        self._fused_kv_weight = torch.cat(kv_weights, dim=0)
-        if has_bias:
-            kv_biases = [a.qkv_proj.bias[a.q_size :] for a in layers_attn]
-            self._fused_kv_bias: torch.Tensor | None = torch.cat(kv_biases, dim=0)
-        else:
-            self._fused_kv_bias = None
-
-        # K-norm weights stacked into one contiguous [num_layers, head_dim]
-        # tensor so the per-layer K-norm runs as a single grouped kernel.
+        # A raw concatenation of online-quantized QKV weights would discard
+        # their block scales and create an extra persistent weight buffer.
+        # Preserve the native quantized Linear path for context projection.
+        # VLLM-DFLASH2-MEM-OPT-009: qkv_proj de-fused into q/k/v linears.
+        # Use the per-layer linear path for context KV if either the K or V
+        # projection is FP8 (a fused BF16 GEMM cannot consume an FP8 weight).
+        _a0 = layers_attn[0]
+        self._context_kv_uses_layer_linears = (
+            _a0.k_proj.weight.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+            or _a0.v_proj.weight.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+        )
+        # K-norm weights are independent of the projection representation.
         self._k_norm_weights = torch.stack(
             [a.k_norm.weight.data for a in layers_attn], dim=0
         ).contiguous()
+        if self._context_kv_uses_layer_linears:
+            return
+
+        # KV projection weights: [num_layers * 2 * kv_size, hidden_size].
+        # De-fused: concatenate the separate K and V projection weights.
+        kv_weights = [
+            torch.cat([a.k_proj.weight, a.v_proj.weight], dim=0)
+            for a in layers_attn
+        ]
+        self._fused_kv_weight = torch.cat(kv_weights, dim=0)
+        if has_bias:
+            kv_biases = [
+                torch.cat([a.k_proj.bias, a.v_proj.bias], dim=0)
+                for a in layers_attn
+            ]
+            self._fused_kv_bias: torch.Tensor | None = torch.cat(kv_biases, dim=0)
+        else:
+            self._fused_kv_bias = None
 
     def _build_fused_kv_buffers(self) -> None:
         """Build fused weight buffers for precompute_and_store_context_kv.
@@ -511,7 +544,7 @@ class DFlashQwen3Model(nn.Module):
         """
         layers_attn = [layer.self_attn for layer in self.layers]
         attn0 = layers_attn[0]
-        has_bias = attn0.qkv_proj.bias is not None
+        has_bias = attn0.k_proj.bias is not None and attn0.v_proj.bias is not None
 
         self._build_context_kv_buffers(layers_attn, has_bias)
 
@@ -560,6 +593,19 @@ class DFlashQwen3Model(nn.Module):
             self._hidden_norm_weight,
             self._rms_norm_eps,
         )
+        if self._context_kv_uses_layer_linears:
+            projected_kv = []
+            for attn in (layer.self_attn for layer in self.layers):
+                # De-fused: project K and V separately; each applies its own
+                # quant method, so mixed BF16/FP8 across K/V is handled.
+                k_ctx, _ = attn.k_proj(normed_context_states)
+                v_ctx, _ = attn.v_proj(normed_context_states)
+                projected_kv.append(torch.cat([k_ctx, v_ctx], dim=-1))
+            all_kv = torch.stack(projected_kv, dim=0).view(
+                num_layers, num_ctx, 2, num_kv_heads, head_dim
+            )
+            return all_kv[:, :, 0].contiguous(), all_kv[:, :, 1].contiguous()
+
         all_kv_flat = F.linear(
             normed_context_states, self._fused_kv_weight, self._fused_kv_bias
         )
@@ -712,7 +758,8 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         self.config = self.draft_model_config.hf_config
         if getattr(self.config, "draft_vocab_size", None) is None:
             self.config.draft_vocab_size = getattr(self.config, "vocab_size", None)
-        target_layer_num = vllm_config.model_config.get_num_layers(
+        target_config = vllm_config.speculative_config.target_model_config
+        target_layer_num = target_config.get_num_layers(
             vllm_config.parallel_config
         )
         self.model = self.model_cls(
@@ -730,7 +777,7 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         self.logits_processor = LogitsProcessor(
             self.config.draft_vocab_size, scale=logit_scale
         )
-        target_vocab_size = vllm_config.model_config.get_vocab_size()
+        target_vocab_size = target_config.get_vocab_size()
         if self.config.draft_vocab_size != target_vocab_size:
             self.draft_id_to_target_id = nn.Parameter(
                 torch.zeros(self.config.draft_vocab_size, dtype=torch.long),
@@ -767,6 +814,7 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
+        hidden_states = hidden_states.to(dtype=self.lm_head.weight.dtype)
         logits = self.logits_processor(self.lm_head, hidden_states)
         if self.draft_id_to_target_id is None:
             return logits
@@ -787,6 +835,11 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         context_slot_mapping: torch.Tensor | list[torch.Tensor | None] | None = None,
     ) -> None:
         """Precompute projected + RoPE'd K/V and write to cache."""
+        # Online quantization replaces the resident weight with FP8, but its
+        # dynamic activation quantizer still expects the original model dtype.
+        context_states = context_states.to(
+            dtype=getattr(self.model.fc, "orig_dtype", self.model.fc.weight.dtype)
+        )
         self.model.precompute_and_store_context_kv(
             context_states, context_positions, context_slot_mapping
         )
@@ -808,6 +861,9 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
                 "means the draft model's target_layer_ids reference layers that "
                 "do not exist in the target model (incompatible draft/target pair)."
             )
+        hidden_states = hidden_states.to(
+            dtype=getattr(self.model.fc, "orig_dtype", self.model.fc.weight.dtype)
+        )
         result = self.model.fc(hidden_states)
         if needs_squeeze:
             result = result.squeeze(0)

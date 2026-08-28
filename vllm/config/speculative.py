@@ -3,6 +3,7 @@
 
 import copy
 import functools
+import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
@@ -911,7 +912,12 @@ class SpeculativeConfig:
                     trust_remote_code=self.target_model_config.trust_remote_code,
                     allowed_local_media_path=self.target_model_config.allowed_local_media_path,
                     allowed_media_domains=self.target_model_config.allowed_media_domains,
-                    dtype=self.target_model_config.dtype,
+                    dtype=(
+                        "bfloat16"
+                        if self.method == "dflash"
+                        and os.environ.get("VLLM_DFLASH2_DRAFT_BF16") == "1"
+                        else self.target_model_config.dtype
+                    ),
                     seed=self.target_model_config.seed,
                     revision=self.revision,
                     code_revision=self.code_revision,

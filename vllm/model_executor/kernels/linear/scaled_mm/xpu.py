@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 import torch
 
+from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTensorSym,
     kFp8DynamicTokenSym,
@@ -190,6 +191,17 @@ class XPUW8A16FP8LinearKernel(FP8ScaledMMLinearKernel):
 
 
 class XPUFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
+    def __init__(self, config: FP8ScaledMMLinearLayerConfig):
+        super().__init__(config)
+        # Inductor's XPU Triton lowering cannot compile clamp/cast arithmetic
+        # directly in float8_e4m3fn. Keep activation quantization as an opaque
+        # XPU custom op while the following GEMM remains native _xpu_C.
+        self.quant_fp8 = QuantFP8(
+            static=config.activation_quant_key.scale.static,
+            group_shape=config.activation_quant_key.scale.group_shape,
+            compile_native=False,
+        )
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None

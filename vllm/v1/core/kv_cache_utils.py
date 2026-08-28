@@ -1270,6 +1270,40 @@ def _get_kv_cache_groups_uniform_page_size(
         # layers while accommodating speculative decoding drafters that add
         # extra layers to one attention type.
         group_size = max_num_layers
+    # The min/max heuristic above can over-pad the larger buckets when one
+    # bucket is a small outlier (e.g. a 5-layer speculative draft alongside
+    # 48 full-attention + 16 linear-attention layers forces group_size=5,
+    # padding the 48-bucket by 2 and the 16-bucket by 4). Search divisor-based
+    # candidates for a group_size that strictly reduces total padding and use
+    # it if so. This is a no-op for the common n:1 pattern (where the min is
+    # already optimal) and fixes the FIXME above for disparate patterns
+    # (e.g. 20 full + 30 sw -> group_size 10).
+    _bucket_sizes = [len(layers) for layers in layer_buckets]
+
+    def _total_padding(g: int) -> int:
+        return sum((g - s % g) % g for s in _bucket_sizes)
+
+    _default_padding = _total_padding(group_size)
+    _candidates: set[int] = set()
+    for _size in _bucket_sizes:
+        _d = 1
+        while _d * _d <= _size:
+            if _size % _d == 0:
+                _candidates.add(_d)
+                _candidates.add(_size // _d)
+            _d += 1
+    _candidates.discard(0)
+    _candidates.discard(1)  # g=1 disables grouping; keep the default then
+    if _candidates:
+        _best = min(
+            _candidates,
+            key=lambda g: (
+                _total_padding(g),
+                sum((s + g - 1) // g for s in _bucket_sizes),
+            ),
+        )
+        if _total_padding(_best) < _default_padding:
+            group_size = _best
     grouped_layers = []
     for layers in layer_buckets:
         num_padding_layers = group_size - len(layers) % group_size

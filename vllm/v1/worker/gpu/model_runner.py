@@ -878,6 +878,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         torch.accelerator.empty_cache()
         start_free_gpu_memory = torch.accelerator.get_memory_info()[0]
 
+        def log_capture_memory(stage: str) -> None:
+            free, total = torch.accelerator.get_memory_info()
+            allocated = torch.xpu.memory_allocated()
+            reserved = torch.xpu.memory_reserved()
+            logger.info(
+                "OPT002 memory %s: free=%.3f GiB total=%.3f GiB "
+                "torch_allocated=%.3f GiB torch_reserved=%.3f GiB",
+                stage,
+                free / (1 << 30),
+                total / (1 << 30),
+                allocated / (1 << 30),
+                reserved / (1 << 30),
+            )
+
+        log_capture_memory("before_target_graphs")
+
         with self.maybe_setup_dummy_loras(self.lora_config):
             if capture_encoder:
                 self.model_state.encoder_runner.capture()
@@ -895,9 +911,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     use_aux_hidden_state_outputs=self.use_aux_hidden_state_outputs,
                     lora_capture_hook=create_lora_capture_hook(self.lora_config, self),
                 )
+                log_capture_memory("after_target_graphs_before_dflash")
                 if self.speculator is not None:
                     with use_workspace_lane(self._draft_workspace_lane):
                         self.speculator.capture()
+                    log_capture_memory("after_dflash_graph")
                 if self.adaptive_verification is not None:
                     with self.step_timing.collect() as timings:
                         for batch in self.adaptive_verification.batches_to_profile(

@@ -941,6 +941,69 @@ def get_draft_quant_config(vllm_config: VllmConfig) -> "QuantizationConfig | Non
     draft_model_config = vllm_config.speculative_config.draft_model_config
     draft_load_config = vllm_config.load_config
 
+    # SpeculativeConfig builds the draft ModelConfig directly rather than via
+    # EngineArgs, so online quantization shorthands have not been expanded yet.
+    # Resolve them here and bypass checkpoint-config discovery: online methods
+    # intentionally quantize the draft's BF16 weights while loading.
+    if draft_model_config is not None:
+        from vllm.config.quantization import (
+            ONLINE_QUANT_SHORTHAND_NAMES,
+            resolve_quantization_config,
+        )
+
+        if draft_model_config.quantization in ONLINE_QUANT_SHORTHAND_NAMES:
+            from vllm.model_executor.layers.quantization.online.base import (
+                OnlineQuantizationConfig,
+            )
+
+            args = resolve_quantization_config(
+                draft_model_config.quantization,
+                draft_model_config.quantization_config,
+            )
+            assert args is not None
+
+            # VLLM-DFLASH2-MEM-OPT-009: selective FP8 for the draft model.
+            # Set VLLM_DFLASH2_FP8_EXCLUDE to a comma-separated list of group
+            # names ("attention", "mlp", "fc") to keep those groups in BF16
+            # while FP8-quantizing the rest. Uses the existing ignored_layers
+            # mechanism: matching prefixes get UnquantizedLinearMethod (BF16).
+            import os as _os
+            _exclude_raw = _os.environ.get("VLLM_DFLASH2_FP8_EXCLUDE", "")
+            if _exclude_raw.strip():
+                # Layer prefixes in this model carry a "model." prefix
+                # (e.g. model.layers.0.self_attn.q_proj, model.fc).
+                # should_ignore_layer uses re.match (anchored at start) for
+                # "re:" targets, so the pattern must account for the prefix.
+                # The (model\.)? group makes the pattern robust to both
+                # prefixed and unprefixed naming.
+                # Coarse groups (whole attention / MLP / fc) plus fine-grained
+                # per-projection options (q/k/v/o). Fine-grained options require
+                # the de-fused q/k/v linears (MEM-OPT-009) so each projection
+                # has its own layer name and can be individually ignored.
+                _group_to_patterns = {
+                    "attention": ["re:(model\\.)?layers\\.\\d+\\.self_attn\\."],
+                    "mlp": ["re:(model\\.)?layers\\.\\d+\\.mlp\\."],
+                    "fc": ["re:(model\\.)?fc"],
+                    "boundary": ["re:(model\\.)?fc"],
+                    "q": ["re:(model\\.)?layers\\.\\d+\\.self_attn\\.q_proj"],
+                    "k": ["re:(model\\.)?layers\\.\\d+\\.self_attn\\.k_proj"],
+                    "v": ["re:(model\\.)?layers\\.\\d+\\.self_attn\\.v_proj"],
+                    "o": ["re:(model\\.)?layers\\.\\d+\\.self_attn\\.o_proj"],
+                }
+                for _group in _exclude_raw.split(","):
+                    _group = _group.strip()
+                    for _pat in _group_to_patterns.get(_group, []):
+                        if _pat not in args.ignore:
+                            args.ignore.append(_pat)
+                import logging as _logging
+                _logging.getLogger(__name__).info(
+                    "VLLM-DFLASH2-MEM-OPT-009: selective FP8 active, "
+                    "excluded groups=%s, ignore patterns=%s",
+                    _exclude_raw, args.ignore,
+                )
+
+            return OnlineQuantizationConfig(args=args)
+
     return (
         VllmConfig.get_quantization_config(draft_model_config, draft_load_config)
         if draft_model_config

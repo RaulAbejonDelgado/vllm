@@ -112,6 +112,10 @@ class DFlashSpeculator(DraftModelSpeculator):
         )
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        # The XPU DFlash FULL graph retains a graph-private reservation the
+        # size of the shared LM head. Keep target graphs enabled, while the
+        # compiled DFlash forward executes outside graph capture.
+        cudagraph_mode = CUDAGraphMode.NONE
         wants_full = cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
         supports_full = (
             self.attn_cg_support.min_cg_support.value
